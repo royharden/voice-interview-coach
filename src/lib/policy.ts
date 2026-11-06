@@ -1,6 +1,5 @@
 import {
   FILLER_WORDS,
-  type CheckDecision,
   type SessionSettings,
   type StarResult,
   type TurnCheck,

@@ -40,10 +40,6 @@ export function InterviewRoom({
   const [orbPhase, setOrbPhase] = useState<OrbPhase>("idle");
   const demoActiveRef = useRef(false);
 
-  const settings = useMemo(
-    () => ({ ...config.settings, minPauseMs: minPause, maxPauseMs: maxPause, threshold }),
-    [config.settings, minPause, maxPause, threshold],
-  );
   // keep the live policy in sync with the drawer
   config.settings.minPauseMs = minPause;
   config.settings.maxPauseMs = maxPause;
