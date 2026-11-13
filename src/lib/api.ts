@@ -33,6 +33,7 @@ function fnHeaders(): HeadersInit {
 }
 
 async function postJson<T>(fn: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  if (!url || !anonKey) throw new Error("supabase functions are not configured");
   const res = await fetch(`${url}/functions/v1/${fn}`, {
     method: "POST",
     headers: fnHeaders(),
@@ -158,6 +159,7 @@ export async function generateFeedback(opts: {
 }
 
 export async function openAiTts(text: string): Promise<ArrayBuffer> {
+  if (!url || !anonKey) throw new Error("supabase functions are not configured");
   const res = await fetch(`${url}/functions/v1/tts`, {
     method: "POST",
     headers: fnHeaders(),

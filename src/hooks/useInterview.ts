@@ -17,7 +17,8 @@ import {
   summarizeChecks,
 } from "@/lib/policy";
 import { heuristicShouldEnd, heuristicStar } from "@/lib/heuristic";
-import { supabase } from "@/lib/supabaseClient";
+import { localFeedback, localFollowUp, localQuestions } from "@/lib/localCoach";
+import { openAppStore, type SessionStore } from "@/lib/sessionStore";
 import {
   type FeedbackResult,
   type SessionConfig,
@@ -37,17 +38,15 @@ export interface ReportData {
 
 const TICK_MS = 120;
 
-// Bounds enforced by the anon INSERT policies (see the
-// restrict_data_table_writes migration).
-const DB_LIMITS = { role: 200, jobDescription: 2000, question: 1000, transcript: 20_000 };
+const remoteCoach = Boolean(import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY);
 
-export function useInterview(config: SessionConfig) {
+export function useInterview(config: SessionConfig, opts?: { manualOnly?: boolean }) {
   const [phase, setPhase] = useState<RoomPhase>("asking");
   const [turns, setTurns] = useState<TurnState[]>([]);
   const [currentTurn, setCurrentTurn] = useState<TurnState | null>(null);
   const [checks, setChecks] = useState<TurnCheck[]>([]);
   const [lastCheckLatency, setLastCheckLatency] = useState<number | null>(null);
-  const [engine, setEngine] = useState<"jev" | "heuristic">("jev");
+  const [engine, setEngine] = useState<"jev" | "heuristic">(remoteCoach ? "jev" : "heuristic");
   const [report, setReport] = useState<ReportData | null>(null);
 
   const currentTurnRef = useRef<TurnState | null>(null);
@@ -62,15 +61,20 @@ export function useInterview(config: SessionConfig) {
   const abortRef = useRef<AbortController | null>(null);
   const finishedRef = useRef(false);
   const endingRef = useRef(false);
-  const engineRef = useRef<"jev" | "heuristic">("jev");
+  const engineRef = useRef<"jev" | "heuristic">(remoteCoach ? "jev" : "heuristic");
   const phaseRef = useRef<RoomPhase>("asking");
   const configRef = useRef(config);
   const sessionIdRef = useRef<string | null>(null);
+  const storeRef = useRef<SessionStore | null>(null);
   const followUpForRef = useRef<Set<number>>(new Set());
+  const manualOnlyRef = useRef(Boolean(opts?.manualOnly));
 
   useEffect(() => {
     configRef.current = config;
   }, [config]);
+  useEffect(() => {
+    manualOnlyRef.current = Boolean(opts?.manualOnly);
+  }, [opts?.manualOnly]);
   useEffect(() => {
     phaseRef.current = phase;
   }, [phase]);
@@ -81,24 +85,35 @@ export function useInterview(config: SessionConfig) {
     checksRef.current = checks;
   }, [checks]);
 
+  const nextQuestionRef = useRef<() => Promise<void>>(async () => {});
+
   useEffect(() => {
+    let live = true;
+    const store = openAppStore();
+    storeRef.current = store;
     (async () => {
-      const { data, error } = await supabase
-        .from("sessions")
-        .insert({
-          role: config.role.slice(0, DB_LIMITS.role),
-          seniority: config.seniority,
-          interview_type: config.interviewType,
-          job_description: config.jobDescription.slice(0, DB_LIMITS.jobDescription) || null,
-          settings: config.settings,
-          interviewer_mode: config.interviewerMode,
-        })
-        .select("id")
-        .maybeSingle();
-      if (error) console.error("session insert failed:", error.message);
-      else if (data) sessionIdRef.current = data.id;
+      if (store) {
+        try {
+          const id = await store.insertSession(configRef.current);
+          if (!live) return;
+          if (id) sessionIdRef.current = id;
+        } catch (err) {
+          console.error("session insert failed:", err);
+        }
+      }
+      if (!live) return;
+      await nextQuestionRef.current();
     })();
+    return () => {
+      live = false;
+    };
+    // The first question waits until the session row exists.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const pushCheck = useCallback((check: TurnCheck) => {
+    checksRef.current = [...checksRef.current, check];
+    setChecks(checksRef.current);
   }, []);
 
   const transcriptSoFar = useCallback((): string => {
@@ -112,44 +127,10 @@ export function useInterview(config: SessionConfig) {
   // ------------------------------------------------------------------
   const persistTurn = useCallback(async (turn: TurnState) => {
     const sid = sessionIdRef.current;
-    if (!sid) return;
+    const store = storeRef.current;
+    if (!sid || !store) return;
     try {
-      const { data, error } = await supabase
-        .from("turns")
-        .insert({
-          session_id: sid,
-          idx: turn.idx,
-          kind: turn.kind,
-          question: turn.question.slice(0, DB_LIMITS.question),
-          transcript: turn.transcript.slice(0, DB_LIMITS.transcript) || null,
-          started_at: new Date(turn.startedAt).toISOString(),
-          ended_at: turn.endedAt ? new Date(turn.endedAt).toISOString() : null,
-          end_reason: turn.endReason ?? null,
-          duration_ms: turn.durationMs ?? null,
-          wpm: turn.wpm ?? null,
-          filler_count: turn.fillerCount ?? null,
-          star: turn.star ?? null,
-          composite: turn.composite ?? null,
-          jev_response: (turn.star?.raw as object) ?? null,
-        })
-        .select("id")
-        .maybeSingle();
-      if (error) throw error;
-      if (data && checksRef.current.length) {
-        const rows = checksRef.current.map((c) => ({
-          turn_id: data.id,
-          t_ms: Math.round(c.tMs),
-          words: c.words,
-          finished_p: c.finishedP,
-          mid_sentence_p: c.midSentenceP,
-          end_prob: c.endProb,
-          latency_ms: c.latencyMs,
-          input_tokens: c.inputTokens,
-          cost_usd: c.costUsd,
-          decision: c.decision,
-        }));
-        await supabase.from("turn_checks").insert(rows);
-      }
+      await store.insertTurn(sid, turn, checksRef.current);
     } catch (err) {
       console.error("persist failed:", err);
     }
@@ -171,8 +152,8 @@ export function useInterview(config: SessionConfig) {
       setCurrentTurn(turn);
       currentTurnRef.current = turn;
       interimRef.current = "";
-      setChecks([]);
       checksRef.current = [];
+      setChecks([]);
       finishedRef.current = false;
       endingRef.current = false;
       inFlightRef.current = false;
@@ -208,11 +189,18 @@ export function useInterview(config: SessionConfig) {
       }
       askQuestion(fresh, "question");
     } catch (err) {
-      console.error("question generation failed:", err);
-      void finishSession();
+      console.error("question generation failed, bank fallback:", err);
+      const used = new Set(turnsRef.current.map((t) => t.question));
+      const fresh = localQuestions(cfg.interviewType, 1, used)[0];
+      if (!fresh) {
+        void finishSession();
+        return;
+      }
+      askQuestion(fresh, "question");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [askQuestion]);
+  nextQuestionRef.current = nextQuestion;
 
   // ------------------------------------------------------------------
   // Turn completion: Jev STAR scoring + follow-up decision
@@ -263,8 +251,9 @@ export function useInterview(config: SessionConfig) {
               mock: configRef.current.interviewerMode === "mock",
             });
             followUp = fu.question;
-          } catch {
-            followUp = null;
+          } catch (err) {
+            console.error("follow-up generation failed, template fallback:", err);
+            followUp = localFollowUp(dim);
           }
         }
       }
@@ -330,6 +319,7 @@ export function useInterview(config: SessionConfig) {
   // ------------------------------------------------------------------
   useEffect(() => {
     const id = setInterval(async () => {
+      if (manualOnlyRef.current) return;
       if (phaseRef.current !== "answering" || finishedRef.current || endingRef.current) return;
       const now = Date.now();
       const cfg = configRef.current;
@@ -359,20 +349,17 @@ export function useInterview(config: SessionConfig) {
 
       if (engineRef.current === "heuristic") {
         const end = heuristicShouldEnd(transcript, silence);
-        setChecks((c) => [
-          ...c,
-          {
-            tMs,
-            words,
-            finishedP: end ? 0.9 : 0.1,
-            midSentenceP: 0.1,
-            endProb: end ? 0.81 : 0.09,
-            latencyMs: 0,
-            inputTokens: null,
-            costUsd: null,
-            decision: end ? "end_turn" : "keep_listening",
-          },
-        ]);
+        pushCheck({
+          tMs,
+          words,
+          finishedP: end ? 0.9 : 0.1,
+          midSentenceP: 0.1,
+          endProb: end ? 0.81 : 0.09,
+          latencyMs: 0,
+          inputTokens: null,
+          costUsd: null,
+          decision: end ? "end_turn" : "keep_listening",
+        });
         inFlightRef.current = false;
         if (end) void completeTurn("jev");
         return;
@@ -389,20 +376,17 @@ export function useInterview(config: SessionConfig) {
         const endProb = computeEndProb(finishedP, midP);
         const end = shouldEndTurn(endProb, cfg.settings.threshold);
         setLastCheckLatency(res.latency_ms);
-        setChecks((c) => [
-          ...c,
-          {
-            tMs,
-            words,
-            finishedP,
-            midSentenceP: midP,
-            endProb,
-            latencyMs: res.latency_ms,
-            inputTokens: res.usage.input_tokens,
-            costUsd: res.cost_usd,
-            decision: end ? "end_turn" : "keep_listening",
-          },
-        ]);
+        pushCheck({
+          tMs,
+          words,
+          finishedP,
+          midSentenceP: midP,
+          endProb,
+          latencyMs: res.latency_ms,
+          inputTokens: res.usage.input_tokens,
+          costUsd: res.cost_usd,
+          decision: end ? "end_turn" : "keep_listening",
+        });
         if (end) void completeTurn("jev");
       } catch (err) {
         if (!ac.signal.aborted) {
@@ -417,7 +401,7 @@ export function useInterview(config: SessionConfig) {
     }, TICK_MS);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [completeTurn, transcriptSoFar]);
+  }, [completeTurn, pushCheck, transcriptSoFar]);
 
   // ------------------------------------------------------------------
   // Report
@@ -451,7 +435,14 @@ export function useInterview(config: SessionConfig) {
         mock: configRef.current.interviewerMode === "mock",
       });
     } catch (err) {
-      console.error("feedback failed:", err);
+      console.error("feedback failed, template fallback:", err);
+      feedback = localFeedback(
+        turnsRef.current.map((t) => ({
+          question: t.question,
+          composite: t.composite,
+          star: t.star,
+        })),
+      );
     }
 
     setReport({
