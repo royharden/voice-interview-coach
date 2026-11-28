@@ -1,7 +1,5 @@
 # Voice Interview Coach
 
-Product source for SoftwareFactory project `bolt-voice-interview-coach`. The private wrapper one level up holds `START.md`, `CURRENT.md`, `SLOTS.md`, and `.chatexports`. Read that `START.md` for release 0.1.1, service `http://127.0.0.1:24308` epoch 3, and continuation commands.
-
 Local run without provider keys:
 
 ```text
