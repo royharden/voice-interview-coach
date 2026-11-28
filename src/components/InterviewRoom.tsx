@@ -27,9 +27,10 @@ export function InterviewRoom({
   demoScript: number | null;
   onExit: () => void;
 }) {
-  const interview = useInterview(config);
   const stt = useSpeechRecognition();
   const tts = useTts();
+  const typedMode = !stt.supported;
+  const interview = useInterview(config, { manualOnly: typedMode && demoScript == null });
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [typed, setTyped] = useState("");
   const [minPause, setMinPause] = useState(config.settings.minPauseMs);
@@ -49,7 +50,7 @@ export function InterviewRoom({
   config.settings.maxPauseMs = maxPause;
   config.settings.threshold = threshold;
 
-  const useTypedMode = !stt.supported;
+  const useTypedMode = typedMode;
 
   // ------------------------------------------------------------------
   // Orb phase
